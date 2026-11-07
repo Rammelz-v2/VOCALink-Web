@@ -273,8 +273,16 @@ export function useBroadcastSession() {
   // ── Request actions ───────────────────────────────────────────────────────
   const acknowledgeRequest = async (id: string) => {
     try {
+      const req = activeRequests.find(r => r.id === id);
       await api.patch(`/requests/${id}/`, { status: "acknowledged" });
       setActiveRequests(prev => prev.map(r => r.id === id ? { ...r, status: "acknowledged" } : r));
+      if (req) {
+        // Broadcast so the student's app can show immediate feedback.
+        await api.post("/broadcast/", {
+          text: `​[ACK] ${req.student_name}: your request has been seen.`,
+          speaker: "teacher",
+        });
+      }
     } catch { setError("Couldn't update the request."); }
   };
   const resolveRequest = async (id: string) => {
