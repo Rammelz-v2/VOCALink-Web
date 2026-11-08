@@ -7,7 +7,7 @@ import { FieldLabel, TextInput, SelectInput, SaveRow } from "./SettingsFormHelpe
 interface ProfileTabProps {
   pendingPhoto: string | null;
   setPendingPhoto: (url: string | null) => void;
-  fileRef: React.RefObject<HTMLInputElement>;
+  fileRef: React.RefObject<HTMLInputElement | null>;
   onFileChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
   username: string;
   savedDisplayName: string;
