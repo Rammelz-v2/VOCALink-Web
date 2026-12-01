@@ -9,9 +9,22 @@ export type { StudentActivity } from "../types";
 const SpeechRecognition: any =
   (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
-// Ignore final results whose confidence is below this threshold.
-// Confidence of 0 means the browser didn't report it → pass through.
-const CONFIDENCE_THRESHOLD = 0.45;
+// ── Noise-robustness tuning (adjust these by testing in a real noisy room) ──
+// Ignore final results whose confidence is below this. 0 = browser didn't report → pass through.
+const CONFIDENCE_THRESHOLD = 0.6;
+// Drop results with fewer words than this (single-word hits are usually noise).
+const MIN_WORDS = 2;
+// Speech-level gate: a result is only accepted if the mic level (0–1) was at least
+// this high within the last ~1.5 s. Raise it to reject far-away chatter, lower it
+// if quiet speakers get cut off. Only applied when the level meter is running.
+const MIN_LEVEL = 0.08;
+// Level above which we consider "someone is speaking" (used by the watchdog).
+const SPEECH_LEVEL = 0.15;
+// If speech is detected for this long with no recognition result, restart recognition.
+const WATCHDOG_MS = 8000;
+// Restart delays (ms)
+const RESTART_DELAY_NORMAL = 50;
+const RESTART_DELAY_MAX = 3000;
 
 // Max number of failed broadcasts to queue for retry.
 const MAX_RETRY_QUEUE = 8;
@@ -60,6 +73,17 @@ export function useBroadcastSession() {
   const analyserRef         = useRef<AnalyserNode | null>(null);
   const streamRef           = useRef<MediaStream | null>(null);
   const micLevelIntervalRef = useRef<number>(0);
+
+  // ── Noise-handling refs ───────────────────────────────────────────────────
+  const levelMeterOkRef   = useRef(false);   // true only if the level meter is actually running
+  const recentLevelRef    = useRef(0);       // decaying peak of mic level (~1.5 s memory)
+  const speechStartRef    = useRef(0);       // when continuous speech-level audio began (0 = none)
+  const lastLoudAtRef     = useRef(0);       // last time level was above SPEECH_LEVEL
+  const lastResultAtRef   = useRef(0);       // last time recognition produced ANY result
+  const errorStreakRef    = useRef(0);       // consecutive recognition errors (for backoff)
+  const pendingInterimRef = useRef("");      // interim text not yet finalised (flushed on end)
+  const restartTimerRef   = useRef<number>(0);
+  const sendChainRef      = useRef<Promise<void>>(Promise.resolve()); // keeps broadcasts in order
 
   // ── Retry queue: re-send failed broadcasts every 5 s ─────────────────────
   useEffect(() => {
@@ -156,14 +180,47 @@ export function useBroadcastSession() {
     audioCtxRef.current  = null;
     analyserRef.current  = null;
     streamRef.current    = null;
+    levelMeterOkRef.current = false;
+    recentLevelRef.current  = 0;
+    speechStartRef.current  = 0;
     setMicLevel(0);
+  };
+
+  // ── Broadcast one transcript line (ordered, with retry queue on failure) ──
+  const sendTranscript = (text: string) => {
+    sendChainRef.current = sendChainRef.current.then(async () => {
+      if (!sessionActiveRef.current) return;
+      try {
+        await api.post("/broadcast/", { text, speaker: "teacher" });
+        setLastText(text);
+        setSentLines(prev => [...prev.slice(-29), text]);
+        if (!retryQueueRef.current.length) setError("");
+      } catch {
+        if (retryQueueRef.current.length < MAX_RETRY_QUEUE) {
+          retryQueueRef.current.push(text);
+          setError("Connection blip — retrying transcript…");
+        }
+      }
+    });
+  };
+
+  // ── Noise filter: is this text worth broadcasting? ────────────────────────
+  const passesNoiseFilter = (text: string) => {
+    if (!text) return false;
+    if (text.split(/\s+/).length < MIN_WORDS) return false;
+    // Only gate on volume if the meter is actually running (otherwise we'd block everything).
+    if (levelMeterOkRef.current && recentLevelRef.current < MIN_LEVEL) return false;
+    return true;
   };
 
   // ── Speech recognition ────────────────────────────────────────────────────
   const stopRecording = () => {
     isRecordingRef.current = false;
+    window.clearTimeout(restartTimerRef.current);
     recognitionRef.current?.abort();
     recognitionRef.current = null;
+    pendingInterimRef.current = "";
+    errorStreakRef.current = 0;
     setRecording(false);
     setLastText("");
     stopMicLevel();
@@ -179,10 +236,31 @@ export function useBroadcastSession() {
     setError(""); setLastText("");
     isRecordingRef.current = true;
     setRecording(true);
+    errorStreakRef.current  = 0;
+    lastResultAtRef.current = Date.now();
+    speechStartRef.current  = 0;
+    lastLoudAtRef.current   = 0;
+    pendingInterimRef.current = "";
 
-    // Mic level visualiser — best-effort; never blocks STT if getUserMedia fails
+    // Mic level meter + watchdog — best-effort; never blocks STT if getUserMedia fails
     try {
-      const stream   = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          noiseSuppression: true,
+          echoCancellation: true,
+          autoGainControl:  true,
+          channelCount:     1,
+        },
+        video: false,
+      });
+
+      // If the user stopped recording while we were waiting for permission,
+      // release the stream immediately so the mic indicator doesn't stay on.
+      if (!isRecordingRef.current) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
+
       const ctx      = new AudioContext();
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
@@ -191,13 +269,46 @@ export function useBroadcastSession() {
       audioCtxRef.current  = ctx;
       analyserRef.current  = analyser;
       streamRef.current    = stream;
+      levelMeterOkRef.current = true;
+
       const data = new Uint8Array(analyser.frequencyBinCount);
       micLevelIntervalRef.current = window.setInterval(() => {
         analyser.getByteFrequencyData(data);
-        const avg = data.reduce((s, v) => s + v, 0) / data.length;
-        setMicLevel(Math.min(1, avg / 48));
+        const avg   = data.reduce((s, v) => s + v, 0) / data.length;
+        const level = Math.min(1, avg / 48);
+        setMicLevel(level);
+
+        // Decaying peak (~1.5 s memory) used by the speech-level gate
+        recentLevelRef.current = Math.max(recentLevelRef.current * 0.9, level);
+
+        const now = Date.now();
+
+        // Track continuous "someone is speaking" periods
+        if (level > SPEECH_LEVEL) {
+          lastLoudAtRef.current = now;
+          if (!speechStartRef.current) speechStartRef.current = now;
+        } else if (speechStartRef.current && now - lastLoudAtRef.current > 2000) {
+          speechStartRef.current = 0; // went quiet for 2 s → reset
+        }
+
+        // Watchdog: loud audio for WATCHDOG_MS but recognition produced nothing → restart it
+        if (
+          isRecordingRef.current &&
+          speechStartRef.current &&
+          now - Math.max(speechStartRef.current, lastResultAtRef.current) > WATCHDOG_MS
+        ) {
+          lastResultAtRef.current = now;     // avoid re-triggering every tick
+          speechStartRef.current  = now;
+          setError("Mic isn't picking up clearly — restarting. Try moving closer or use quick messages.");
+          recognitionRef.current?.abort();   // onend will restart it cleanly
+        }
       }, 100);
-    } catch {}
+    } catch {
+      levelMeterOkRef.current = false; // no meter → no volume gate, no watchdog
+    }
+
+    // The user may have hit stop during the permission prompt
+    if (!isRecordingRef.current) return;
 
     const createAndStart = () => {
       if (!isRecordingRef.current) return;
@@ -206,46 +317,73 @@ export function useBroadcastSession() {
       recog.continuous     = true;
       recog.interimResults = true;
 
-      recog.onresult = async (e: any) => {
+      recog.onresult = (e: any) => {
+        lastResultAtRef.current = Date.now();
+        errorStreakRef.current  = 0;
+
         let interim = "";
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const r = e.results[i];
           if (r.isFinal) {
+            pendingInterimRef.current = "";
             const conf = r[0].confidence;
             // Filter low-confidence results (conf === 0 means browser didn't report → pass through)
             if (conf > 0 && conf < CONFIDENCE_THRESHOLD) continue;
             const text = r[0].transcript.trim();
-            if (!text || !sessionActiveRef.current) continue;
-            try {
-              await api.post("/broadcast/", { text, speaker: "teacher" });
-              setLastText(text);
-              setSentLines(prev => [...prev.slice(-29), text]);
-              if (!retryQueueRef.current.length) setError("");
-            } catch {
-              if (retryQueueRef.current.length < MAX_RETRY_QUEUE) {
-                retryQueueRef.current.push(text);
-                setError("Connection blip — retrying transcript…");
-              }
-            }
+            if (!sessionActiveRef.current) continue;
+            if (!passesNoiseFilter(text)) continue;
+            sendTranscript(text);
           } else {
             interim += r[0].transcript;
           }
         }
-        if (interim) setLastText(interim);
+        if (interim) {
+          pendingInterimRef.current = interim;
+          setLastText(interim);
+        }
       };
 
       recog.onerror = (e: any) => {
-        if (e.error !== "no-speech" && e.error !== "aborted")
-          setError(`Mic error: ${e.error}`);
+        if (e.error === "no-speech" || e.error === "aborted") return;
+
+        // Permission problems won't fix themselves — stop looping and tell the user.
+        if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+          setError("Microphone permission is blocked. Allow mic access in the browser and try again.");
+          stopRecording();
+          return;
+        }
+
+        // network / audio-capture / etc: let onend retry with backoff
+        errorStreakRef.current += 1;
+        setError(`Mic error: ${e.error}`);
       };
 
-      // Small delay before restart prevents tight-loop crashes on some browsers
       recog.onend = () => {
-        if (isRecordingRef.current) setTimeout(createAndStart, 250);
+        // Don't lose words that were still interim when the session ended
+        const leftover = pendingInterimRef.current.trim();
+        pendingInterimRef.current = "";
+        if (leftover && sessionActiveRef.current && passesNoiseFilter(leftover)) {
+          sendTranscript(leftover);
+        }
+
+        if (!isRecordingRef.current) return;
+
+        // Fast restart normally; exponential backoff after repeated errors
+        const streak = errorStreakRef.current;
+        const delay  = streak > 0
+          ? Math.min(RESTART_DELAY_MAX, 250 * 2 ** (streak - 1))
+          : RESTART_DELAY_NORMAL;
+        restartTimerRef.current = window.setTimeout(createAndStart, delay);
       };
 
       recognitionRef.current = recog;
-      recog.start();
+      try {
+        recog.start();
+      } catch {
+        // start() throws if called while a previous instance is still stopping
+        errorStreakRef.current += 1;
+        restartTimerRef.current = window.setTimeout(createAndStart, 300);
+      }
     };
 
     createAndStart();
@@ -264,7 +402,7 @@ export function useBroadcastSession() {
         setHintDismissed(false);
         startRecording();
       } else {
-        if (recording) stopRecording();
+        if (isRecordingRef.current) stopRecording();
       }
     } catch {}
     setTogglingSession(false);
