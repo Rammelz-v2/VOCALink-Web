@@ -25,6 +25,12 @@ const WATCHDOG_MS = 8000;
 // Restart delays (ms)
 const RESTART_DELAY_NORMAL = 50;
 const RESTART_DELAY_MAX = 3000;
+// Client-side endpointing: in noisy rooms Chrome may never mark a result "final".
+// If the interim text hasn't changed for STABLE_MS, treat the sentence as finished and send it.
+const STABLE_MS = 1200;
+// Hard cap: if one utterance stays unfinalised this long (constant interim updates
+// from noise or non-stop talking), send what we have so nothing is held back.
+const MAX_HOLD_MS = 7000;
 
 // Max number of failed broadcasts to queue for retry.
 const MAX_RETRY_QUEUE = 8;
@@ -83,6 +89,8 @@ export function useBroadcastSession() {
   const errorStreakRef    = useRef(0);       // consecutive recognition errors (for backoff)
   const pendingInterimRef = useRef("");      // interim text not yet finalised (flushed on end)
   const restartTimerRef   = useRef<number>(0);
+  const stableTimerRef    = useRef<number>(0);   // fires when interim text stops changing
+  const utteranceStartRef = useRef(0);           // when the current unfinalised utterance began
   const sendChainRef      = useRef<Promise<void>>(Promise.resolve()); // keeps broadcasts in order
 
   // ── Retry queue: re-send failed broadcasts every 5 s ─────────────────────
@@ -213,9 +221,36 @@ export function useBroadcastSession() {
     return true;
   };
 
+  // ── Endpointing: send interim text that Chrome never finalised ────────────
+  const clearUtteranceTimers = () => {
+    window.clearTimeout(stableTimerRef.current);
+    utteranceStartRef.current = 0;
+  };
+
+  const flushInterim = () => {
+    clearUtteranceTimers();
+    const text = pendingInterimRef.current.trim();
+    pendingInterimRef.current = "";
+    if (!text || !isRecordingRef.current || !sessionActiveRef.current) return;
+    // abort() discards the stalled utterance so a late "final" can't be sent twice;
+    // onend then restarts recognition for the next sentence.
+    recognitionRef.current?.abort();
+    if (passesNoiseFilter(text)) sendTranscript(text);
+  };
+
+  // Called on every interim update: (re)start the "text stopped changing" timer.
+  const armEndpointing = () => {
+    const now = Date.now();
+    if (!utteranceStartRef.current) utteranceStartRef.current = now;
+    window.clearTimeout(stableTimerRef.current);
+    if (now - utteranceStartRef.current >= MAX_HOLD_MS) { flushInterim(); return; }
+    stableTimerRef.current = window.setTimeout(flushInterim, STABLE_MS);
+  };
+
   // ── Speech recognition ────────────────────────────────────────────────────
   const stopRecording = () => {
     isRecordingRef.current = false;
+    clearUtteranceTimers();
     window.clearTimeout(restartTimerRef.current);
     recognitionRef.current?.abort();
     recognitionRef.current = null;
@@ -326,6 +361,7 @@ export function useBroadcastSession() {
           const r = e.results[i];
           if (r.isFinal) {
             pendingInterimRef.current = "";
+            clearUtteranceTimers();
             const conf = r[0].confidence;
             // Filter low-confidence results (conf === 0 means browser didn't report → pass through)
             if (conf > 0 && conf < CONFIDENCE_THRESHOLD) continue;
@@ -340,6 +376,7 @@ export function useBroadcastSession() {
         if (interim) {
           pendingInterimRef.current = interim;
           setLastText(interim);
+          armEndpointing();
         }
       };
 
@@ -360,6 +397,7 @@ export function useBroadcastSession() {
 
       recog.onend = () => {
         // Don't lose words that were still interim when the session ended
+        clearUtteranceTimers();
         const leftover = pendingInterimRef.current.trim();
         pendingInterimRef.current = "";
         if (leftover && sessionActiveRef.current && passesNoiseFilter(leftover)) {
